@@ -157,3 +157,16 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: rgba(14, 22, 24, 0.55);
 }
 .格 b { display: block; font-size: 1.4rem; font-family: var(--display); color: var(--path); }
+
+/* 对齐态：未齐与 pending 同色码（同一票），禁止当成已共享卸挂。 */
+.pending { color: var(--path); }
+.格 b.ok { color: var(--ok); }
+.格 b.pending { color: var(--path); }
+select {
+  font: inherit;
+  color: var(--ink);
+  background: #1a2c2a;
+  border: 1px solid #355048;
+  border-radius: 9px;
+  padding: 0.5rem 0.7rem;
+}

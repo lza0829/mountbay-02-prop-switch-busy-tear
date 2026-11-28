@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接
+from app.modules import 传播切换撕裂 as 切换
 
 api = APIRouter()
 
@@ -36,11 +37,34 @@ class 挂载入(BaseModel):
 
 class 传播入(BaseModel):
     传播: str = Field(description="private|shared|slave")
+    对端名空间键: str | None = Field(default=None, description="走切换记账时必填")
+
+
+class 对齐入(BaseModel):
+    对端名空间键: str
+
+
+class 对端卸载入(BaseModel):
+    对端名空间键: str
+    口径: str | None = Field(default=None, description="缺省按投影口径；shared 须已齐")
 
 
 class 忙点入(BaseModel):
     挂载号: str
     占用说明: str = "演示占用"
+
+
+def _挂载扩展(c, m: dict) -> dict:
+    m = dict(m)
+    m["占用忙点数"] = 切换.占用忙点数(c, m["挂载号"])
+    m["对齐态"] = 切换.对齐态(c, m["挂载号"])
+    m["对端可见否"] = bool(
+        c.execute(
+            "SELECT 1 FROM 对端投影 WHERE 挂载号=? AND 状态='可见' AND 对齐态='已齐' AND 投影传播=? LIMIT 1",
+            (m["挂载号"], m["传播"]),
+        ).fetchone()
+    )
+    return m
 
 
 @api.get("/健康")
@@ -82,7 +106,7 @@ def 演示入册(body: 名空间入 | None = None):
 def 挂载列表():
     with 连接() as c:
         rows = c.execute("SELECT * FROM 挂载账 ORDER BY 申请时 DESC").fetchall()
-    return [行(r) for r in rows]
+        return [_挂载扩展(c, 行(r)) for r in rows]
 
 
 @api.post("/演示/申请挂载")
@@ -113,25 +137,90 @@ def 申请挂载(body: 挂载入):
 
 @api.post("/mnt/{mount_id}/prop")
 def 设传播(mount_id: str, body: 传播入):
-    if body.传播 not in ("private", "shared", "slave"):
+    if body.传播 not in 切换.传播值:
         raise HTTPException(400, "传播须为 private|shared|slave")
     with 连接() as c:
+        if body.对端名空间键:
+            try:
+                a = 切换.切换传播(c, mount_id, body.传播, body.对端名空间键, 此刻())
+            except 切换.切换无对象 as e:
+                raise HTTPException(404, str(e))
+            except 切换.切换参数错 as e:
+                raise HTTPException(400, str(e))
+            except 切换.切换冲突 as e:
+                raise HTTPException(409, str(e))
+            return 行(a)
         r = c.execute("SELECT * FROM 挂载账 WHERE 挂载号=?", (mount_id,)).fetchone()
         if not r:
             raise HTTPException(404, "挂载不存在")
         if r["状态"] != "已挂":
             raise HTTPException(400, "仅已挂可改传播")
+        if c.execute(
+            "SELECT 1 FROM 对端投影 WHERE 挂载号=? AND 状态='可见'", (mount_id,)
+        ).fetchone():
+            raise HTTPException(400, "已有对端投影，须带对端名空间键走切换记账")
         c.execute("UPDATE 挂载账 SET 传播=? WHERE 挂载号=?", (body.传播, mount_id))
         c.commit()
         r = c.execute("SELECT * FROM 挂载账 WHERE 挂载号=?", (mount_id,)).fetchone()
     return 行(r)
 
 
+@api.post("/mnt/{mount_id}/prop/align")
+def 对齐传播(mount_id: str, body: 对齐入):
+    with 连接() as c:
+        try:
+            return 切换.对齐投影(c, mount_id, body.对端名空间键, 此刻())
+        except 切换.切换无对象 as e:
+            raise HTTPException(404, str(e))
+        except 切换.切换参数错 as e:
+            raise HTTPException(400, str(e))
+        except 切换.切换冲突 as e:
+            raise HTTPException(409, str(e))
+
+
+@api.post("/mnt/{mount_id}/peer-umount")
+def 对端卸载(mount_id: str, body: 对端卸载入):
+    with 连接() as c:
+        try:
+            return 切换.对端卸载(c, mount_id, body.对端名空间键, body.口径, 此刻())
+        except 切换.切换无对象 as e:
+            raise HTTPException(404, str(e))
+        except 切换.切换参数错 as e:
+            raise HTTPException(400, str(e))
+        except 切换.切换冲突 as e:
+            raise HTTPException(409, str(e))
+
+
+@api.get("/mnt/{mount_id}/prop-check")
+def 校验口(mount_id: str, 对端名空间键: str):
+    with 连接() as c:
+        try:
+            return 切换.校验(c, mount_id, 对端名空间键)
+        except 切换.切换无对象 as e:
+            raise HTTPException(404, str(e))
+
+
+@api.get("/切换审计")
+def 切换审计列表(挂载号: str | None = None):
+    with 连接() as c:
+        return 切换.审计列表(c, 挂载号)
+
+
+@api.get("/对端投影")
+def 对端投影列表(挂载号: str | None = None):
+    with 连接() as c:
+        return 切换.投影列表(c, 挂载号)
+
+
 @api.get("/忙点闸")
 def 忙点列表():
     with 连接() as c:
-        rows = c.execute("SELECT * FROM 忙点闸 ORDER BY 占用时 DESC").fetchall()
-    return [行(r) for r in rows]
+        rows = [行(r) for r in c.execute("SELECT * FROM 忙点闸 ORDER BY 占用时 DESC").fetchall()]
+        for b in rows:
+            m = c.execute("SELECT 传播 FROM 挂载账 WHERE 挂载号=?", (b["挂载号"],)).fetchone()
+            b["传播"] = m["传播"] if m else ""
+            b["对齐态"] = 切换.对齐态(c, b["挂载号"])
+    return rows
 
 
 @api.post("/演示/占忙点")
@@ -177,10 +266,9 @@ def 卸载(mount_id: str):
             raise HTTPException(404, "挂载不存在")
         if m["状态"] != "已挂":
             raise HTTPException(400, "已非已挂")
-        busy = c.execute(
-            "SELECT COUNT(*) n FROM 忙点闸 WHERE 挂载号=? AND 状态='占用'",
-            (mount_id,),
-        ).fetchone()["n"]
+        if 切换.对齐态(c, mount_id) == "未齐":
+            raise HTTPException(409, "切换未齐，禁止卸载（失败闭）")
+        busy = 切换.占用忙点数(c, mount_id)
         if busy:
             raise HTTPException(409, f"忙点占用中({busy})，拒绝卸载")
         c.execute(
@@ -198,22 +286,27 @@ def 载界验():
         mounts = [行(r) for r in c.execute("SELECT * FROM 挂载账").fetchall()]
         busy = [行(r) for r in c.execute("SELECT * FROM 忙点闸 WHERE 状态='占用'").fetchall()]
         ns = [行(r) for r in c.execute("SELECT * FROM 名空间册").fetchall()]
+        未齐 = 切换.未齐清单(c)
     active = [m for m in mounts if m["状态"] == "已挂"]
     issues = []
     for m in active:
-        if m["传播"] not in ("private", "shared", "slave"):
+        if m["传播"] not in 切换.传播值:
             issues.append(f"{m['挂载号']} 传播非法")
-    busy_ids = {b["挂载号"] for b in busy}
-    for m in mounts:
-        if m["状态"] == "已挂" and m["挂载号"] in busy_ids:
-            # 有忙点是合法态，仅记录
-            pass
-    ok = len(ns) >= 1 and len(active) + sum(1 for m in mounts if m["状态"] == "已卸") >= 1 and not issues
+    ok = (
+        len(ns) >= 1
+        and len(active) + sum(1 for m in mounts if m["状态"] == "已卸") >= 1
+        and not issues
+    )
     return {
         "valid": ok,
         "名空间数": len(ns),
         "已挂数": len(active),
         "忙点数": len(busy),
-        "说明": "名空间、挂载与忙点账可对上；忙点占用时卸载应被拒绝。" if ok else "缺演示链路或传播非法",
+        "对齐态": "未齐" if 未齐 else "已齐",
+        "未齐数": len(未齐),
+        "未齐": 未齐,
+        "说明": "名空间、挂载与忙点账可对上；忙点占用时卸载应被拒绝。"
+        if ok
+        else "缺演示链路或传播非法",
         "issues": issues,
     }
